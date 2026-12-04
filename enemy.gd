@@ -49,6 +49,9 @@ enum BehaviorType {
 
 @export var detection_enabled: bool = true
 
+## How long line-of-sight can be blocked before switching from active pursuit to SEARCH.
+@export_range(0.0, 2.0, 0.05) var lose_sight_grace_time: float = 0.35
+
 @onready var DetectionArea: Area2D = %"DetectionArea (Area2D)"
 @onready var VisionRay: RayCast2D = %"VisionRay (RayCast2D)"
 
@@ -56,6 +59,7 @@ var player: Node2D = null
 
 var last_seen_global_position: Vector2 = Vector2.ZERO
 var has_last_seen_position: bool = false
+var sight_lost_timer: float = 0.0
 
 
 # ----------------------------- #
@@ -159,7 +163,7 @@ func _physics_process(delta: float) -> void:
 	if current_state == State.DEAD:
 		return
 
-	update_detection()
+	update_detection(delta)
 	_process_state(delta)
 
 	if current_state == State.DEAD:
@@ -221,11 +225,15 @@ func change_state(new_state: State) -> void:
 
 	if new_state == State.CHASE:
 		using_navigation = false
+		sight_lost_timer = 0.0
 		chase_check_timer = 0.0
 		chase_stuck_timer = 0.0
 
 		if is_instance_valid(player):
 			chase_distance_at_check = global_position.distance_to(player.global_position)
+
+	elif new_state == State.SEARCH:
+		sight_lost_timer = 0.0
 
 	state_changed.emit(old_state, new_state)
 
@@ -286,9 +294,10 @@ func _move_along_nav_agent(target_pos: Vector2, delta: float) -> bool:
 # DETECTION
 # ----------------------------- #
 
-func update_detection() -> void:
+func update_detection(delta: float) -> void:
 	if !detection_enabled:
 		player = null
+		sight_lost_timer = 0.0
 		return
 
 	var detected_player: Node2D = null
@@ -301,17 +310,25 @@ func update_detection() -> void:
 
 	if is_instance_valid(detected_player):
 		player = detected_player
+		sight_lost_timer = 0.0
 		update_last_seen_position(player)
 		react_to_player()
 		return
 
+	# Player might be temporarily behind a corner or outside DetectionArea.
 	if is_instance_valid(player):
 		if can_see_player(player):
+			sight_lost_timer = 0.0
 			update_last_seen_position(player)
 			react_to_player()
+		elif current_state in [State.CHASE, State.FLEE, State.SHOOT]:
+			sight_lost_timer += delta
+			if sight_lost_timer >= lose_sight_grace_time:
+				lose_sight_of_player()
 		else:
-			lose_sight_of_player()
+			player = null
 	else:
+		sight_lost_timer = 0.0
 		player = null
 
 
@@ -392,18 +409,17 @@ func chase(delta: float) -> void:
 		return
 
 	var has_line_of_sight: bool = can_see_player(player)
-	if !has_line_of_sight:
-		lose_sight_of_player()
-		return
 
-	update_last_seen_position(player)
+	if has_line_of_sight:
+		update_last_seen_position(player)
+		if using_navigation and chase_stuck_timer == 0.0:
+			using_navigation = false
+	else:
+		# Briefly blocked by a corner: route with navigation toward last seen spot
+		# before committing to SEARCH.
+		using_navigation = true
 
-	# If we were using navigation and now have a clean line of sight and aren't stuck,
-	# switch back to direct chase so movement stays snappy.
-	if using_navigation and chase_stuck_timer == 0.0:
-		using_navigation = false
-
-	if !using_navigation:
+	if !using_navigation and has_line_of_sight:
 		var direction: Vector2 = get_direction_to_target(player.global_position)
 		rotate_to(direction, delta)
 		accelerate_toward(direction, 1.0, delta)
@@ -443,9 +459,9 @@ func navigation_chase(delta: float) -> void:
 		change_state(State.SEARCH)
 		return
 
-	if !_move_along_nav_agent(player.global_position, delta):
-		# Fallback to direct steering if the nav mesh isn't ready or target is outside mesh.
-		var direction: Vector2 = get_direction_to_target(player.global_position)
+	var nav_goal: Vector2 = player.global_position if can_see_player(player) else last_seen_global_position
+	if !_move_along_nav_agent(nav_goal, delta):
+		var direction: Vector2 = get_direction_to_target(nav_goal)
 		rotate_to(direction, delta)
 		accelerate_toward(direction, 1.0, delta)
 
@@ -459,11 +475,12 @@ func flee(delta: float) -> void:
 		change_state(State.SEARCH)
 		return
 
-	if !can_see_player(player):
+	if !can_see_player(player) and sight_lost_timer >= lose_sight_grace_time:
 		lose_sight_of_player()
 		return
 
-	update_last_seen_position(player)
+	if can_see_player(player):
+		update_last_seen_position(player)
 
 	var flee_dir: Vector2 = -get_direction_to_target(player.global_position)
 	navigation_flee(delta, flee_dir)
@@ -520,11 +537,12 @@ func shoot(delta: float) -> void:
 		change_state(State.SEARCH)
 		return
 
-	if !can_see_player(player):
+	if !can_see_player(player) and sight_lost_timer >= lose_sight_grace_time:
 		lose_sight_of_player()
 		return
 
-	update_last_seen_position(player)
+	if can_see_player(player):
+		update_last_seen_position(player)
 
 	var direction: Vector2 = get_direction_to_target(player.global_position)
 	rotate_to(direction, delta)

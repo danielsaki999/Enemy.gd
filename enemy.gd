@@ -219,7 +219,6 @@ func change_state(new_state: State) -> void:
 	old_state = current_state
 	current_state = new_state
 
-	# Reset chase calculations when entering chase.
 	if new_state == State.CHASE:
 		using_navigation = false
 		chase_check_timer = 0.0
@@ -236,8 +235,11 @@ func change_state(new_state: State) -> void:
 # ----------------------------- #
 
 func accelerate_toward(direction: Vector2, speed_scale: float, delta: float) -> void:
-	var target_velocity: Vector2 = direction.normalized() * speed * speed_scale
+	if direction.is_zero_approx():
+		decelerate(delta)
+		return
 
+	var target_velocity: Vector2 = direction.normalized() * speed * speed_scale
 	velocity = velocity.move_toward(target_velocity, delta * acceleration)
 
 
@@ -256,6 +258,30 @@ func get_direction_to_target(target_position: Vector2) -> Vector2:
 	return global_position.direction_to(target_position)
 
 
+func _move_along_nav_agent(target_pos: Vector2, delta: float) -> bool:
+	if not is_instance_valid(navAgent):
+		return false
+
+	navAgent.target_position = target_pos
+
+	if navAgent.is_navigation_finished():
+		return false
+
+	var current_path: PackedVector2Array = navAgent.get_current_navigation_path()
+	if current_path.is_empty():
+		return false
+
+	var next_position: Vector2 = navAgent.get_next_path_position()
+	var direction: Vector2 = global_position.direction_to(next_position)
+
+	if direction.is_zero_approx():
+		return false
+
+	accelerate_toward(direction, 1.0, delta)
+	rotate_to(direction, delta)
+	return true
+
+
 # ----------------------------- #
 # DETECTION
 # ----------------------------- #
@@ -267,31 +293,24 @@ func update_detection() -> void:
 
 	var detected_player: Node2D = null
 
-	# First, look for a player inside the detection area.
 	for body in DetectionArea.get_overlapping_bodies():
 		if body is Node2D and body.is_in_group("Player"):
 			if can_see_player(body):
 				detected_player = body
 				break
 
-	# Player is visible inside the detection area.
 	if is_instance_valid(detected_player):
 		player = detected_player
 		update_last_seen_position(player)
 		react_to_player()
 		return
 
-	# Player might have left the detection area.
-	# Keep the reference and check the vision ray anyway.
 	if is_instance_valid(player):
 		if can_see_player(player):
-			# The ray still sees the player, even outside detection range.
 			update_last_seen_position(player)
 			react_to_player()
 		else:
-			# The ray hit an obstacle or no longer sees the player.
 			lose_sight_of_player()
-
 	else:
 		player = null
 
@@ -303,18 +322,13 @@ func can_see_player(body: Node2D) -> bool:
 	if !body.is_in_group("Player") or !detection_enabled:
 		return false
 
-	# Aim the ray directly at the player's current global position.
 	VisionRay.target_position = VisionRay.to_local(body.global_position)
-
-	# Immediately update the ray instead of waiting for another physics frame.
 	VisionRay.force_raycast_update()
 
 	if !VisionRay.is_colliding():
 		return false
 
 	var collider: Object = VisionRay.get_collider()
-
-	# Check whether the ray hit the player or one of its children.
 	return collider == body or (collider is Node and body.is_ancestor_of(collider))
 
 
@@ -329,10 +343,6 @@ func lose_sight_of_player() -> void:
 
 
 func _on_detection_area_body_exited(body: Node2D) -> void:
-	# IMPORTANT:
-	# Do not clear the player reference here.
-	# The vision ray must continue tracking the player outside the area.
-
 	if body == player:
 		pass
 
@@ -364,11 +374,11 @@ func idle(delta: float) -> void:
 	decelerate(delta)
 
 
-func patrol(delta: float) -> void:
+func patrol(_delta: float) -> void:
 	pass
 
 
-func alert(delta: float) -> void:
+func alert(_delta: float) -> void:
 	pass
 
 
@@ -381,42 +391,37 @@ func chase(delta: float) -> void:
 		change_state(State.SEARCH)
 		return
 
-	# Always check visibility before pursuing.
-	if !can_see_player(player):
+	var has_line_of_sight: bool = can_see_player(player)
+	if !has_line_of_sight:
 		lose_sight_of_player()
 		return
 
-	# Keep the last visible position updated.
 	update_last_seen_position(player)
 
-	var direction: Vector2 = get_direction_to_target(player.global_position)
+	# If we were using navigation and now have a clean line of sight and aren't stuck,
+	# switch back to direct chase so movement stays snappy.
+	if using_navigation and chase_stuck_timer == 0.0:
+		using_navigation = false
 
-	rotate_to(direction, delta)
-
-	# MAIN PATHFINDING:
-	# Move directly toward the player.
 	if !using_navigation:
+		var direction: Vector2 = get_direction_to_target(player.global_position)
+		rotate_to(direction, delta)
 		accelerate_toward(direction, 1.0, delta)
-
 		check_chase_progress(delta)
 		return
 
-	# BACKUP PATHFINDING:
-	# Use Godot's NavigationAgent2D after getting stuck.
 	navigation_chase(delta)
 
 
 func check_chase_progress(delta: float) -> void:
-	if !navAgent:
+	if !is_instance_valid(navAgent):
 		return
 
 	chase_check_timer += delta
-
 	if chase_check_timer < chase_check_interval:
 		return
 
 	var current_distance: float = global_position.distance_to(player.global_position)
-
 	var progress: float = chase_distance_at_check - current_distance
 
 	if progress < minimum_chase_progress:
@@ -427,11 +432,9 @@ func check_chase_progress(delta: float) -> void:
 	chase_distance_at_check = current_distance
 	chase_check_timer = 0.0
 
-	# Enemy has been stuck for long enough.
 	if chase_stuck_timer >= stuck_duration:
 		using_navigation = true
 		chase_stuck_timer = 0.0
-
 		navAgent.target_position = player.global_position
 
 
@@ -440,22 +443,11 @@ func navigation_chase(delta: float) -> void:
 		change_state(State.SEARCH)
 		return
 
-	if !navAgent:
-		return
-
-	# Update the navigation destination.
-	navAgent.target_position = player.global_position
-
-	if navAgent.is_navigation_finished():
-		decelerate(delta)
-		return
-
-	var next_position: Vector2 = navAgent.get_next_path_position()
-
-	var direction: Vector2 = global_position.direction_to(next_position)
-
-	accelerate_toward(direction, 1.0, delta)
-	rotate_to(direction, delta)
+	if !_move_along_nav_agent(player.global_position, delta):
+		# Fallback to direct steering if the nav mesh isn't ready or target is outside mesh.
+		var direction: Vector2 = get_direction_to_target(player.global_position)
+		rotate_to(direction, delta)
+		accelerate_toward(direction, 1.0, delta)
 
 
 # ----------------------------- #
@@ -473,33 +465,19 @@ func flee(delta: float) -> void:
 
 	update_last_seen_position(player)
 
-	var direction: Vector2 = -get_direction_to_target(player.global_position)
+	var flee_dir: Vector2 = -get_direction_to_target(player.global_position)
+	navigation_flee(delta, flee_dir)
+	rotate_to(flee_dir, delta)
 
-	navigation_flee(delta)
-	rotate_to(direction, delta)
 
-
-func navigation_flee(delta: float) -> void:
+func navigation_flee(delta: float, flee_dir: Vector2) -> void:
 	if !is_instance_valid(player):
 		change_state(State.SEARCH)
 		return
 
-	if !navAgent:
-		return
-
-	# Update the navigation destination.
-	navAgent.target_position = -player.global_position
-
-	if navAgent.is_navigation_finished():
-		decelerate(delta)
-		return
-
-	var next_position: Vector2 = navAgent.get_next_path_position()
-
-	var direction: Vector2 = global_position.direction_to(next_position)
-
-	accelerate_toward(direction, 1.0, delta)
-	rotate_to(direction, delta)
+	var flee_target: Vector2 = global_position + flee_dir.normalized() * 120.0
+	if !_move_along_nav_agent(flee_target, delta):
+		accelerate_toward(flee_dir, 1.0, delta)
 
 
 # ----------------------------- #
@@ -513,30 +491,22 @@ func search(delta: float) -> void:
 		change_state(State.IDLE)
 		return
 
-	if !navAgent:
-		return
-
-	# Use Godot navigation to reach the last known position.
-	navAgent.target_position = last_seen_global_position
-
 	var distance_to_last_seen: float = global_position.distance_to(last_seen_global_position)
 
-	# Reached the last known position.
-	if (distance_to_last_seen <= search_arrival_distance or navAgent.is_navigation_finished()):
+	if distance_to_last_seen <= search_arrival_distance:
 		decelerate(delta)
-
 		has_last_seen_position = false
 		player = null
-
 		change_state(State.IDLE)
 		return
 
-	var next_position: Vector2 = navAgent.get_next_path_position()
+	if is_instance_valid(navAgent):
+		if _move_along_nav_agent(last_seen_global_position, delta):
+			return
 
-	var direction: Vector2 = global_position.direction_to(next_position)
-
-	accelerate_toward(direction, 1.0, delta)
+	var direction: Vector2 = get_direction_to_target(last_seen_global_position)
 	rotate_to(direction, delta)
+	accelerate_toward(direction, 1.0, delta)
 
 
 # ----------------------------- #
@@ -557,25 +527,17 @@ func shoot(delta: float) -> void:
 	update_last_seen_position(player)
 
 	var direction: Vector2 = get_direction_to_target(player.global_position)
-
 	rotate_to(direction, delta)
-
-	# Implement actual shooting in a turret subclass.
 
 
 # ----------------------------- #
 # SPECIAL STATES
 # ----------------------------- #
 
-func knife(delta: float) -> void:
+func knife(_delta: float) -> void:
 	pass
 
 
-## The pull is solved in the puller's frame of reference:
-## the destination is a point in front of the puller (following their live aim),
-## and the enemy's velocity is the puller's velocity plus an approach velocity.
-## Because of that, the puller can keep running at any speed and the enemy
-## still lands in front of them instead of trailing behind.
 func pulled(delta: float) -> void:
 	pull_elapsed += delta
 
@@ -586,17 +548,11 @@ func pulled(delta: float) -> void:
 			owner_velocity = (pull_owner as CharacterBody2D).velocity
 
 		_update_pull_direction(delta)
-
-		# Destination is always re-computed from the player's CURRENT position
-		# and CURRENT aim, so it moves with the player.
 		pull_target_position = (pull_owner.global_position + pull_direction * pull_distance)
 
 	var distance: float = global_position.distance_to(pull_target_position)
 
-	# Finish the pull when close enough or when the timeout expires.
 	if (distance <= pull_arrival_distance or pull_elapsed >= pull_max_duration):
-		# Keep the player's momentum so the enemy doesn't snap to a halt
-		# and fall behind a moving player. The stun friction slows it down.
 		velocity = owner_velocity
 		pull_owner = null
 
@@ -605,26 +561,19 @@ func pulled(delta: float) -> void:
 		return
 
 	var direction: Vector2 = global_position.direction_to(pull_target_position)
-
-	# Approach speed relative to the player, slowing near the destination.
 	var approach_speed: float = minf(sqrt(2.0 * pull_deceleration * distance), pull_speed)
 
-	# Carry the enemy with the player, then add the approach on top.
 	velocity = owner_velocity + direction * approach_speed
-
 	rotate_to(direction, delta)
 
 
-## Smoothly turns the pull direction toward where the puller is aiming now.
 func _update_pull_direction(delta: float) -> void:
 	var aim: Vector2 = pull_owner.get_global_mouse_position() - pull_owner.global_position
 
-	# Mouse is basically on top of the player: keep the previous direction.
 	if aim.length() < pull_aim_deadzone:
 		return
 
 	var weight: float = clampf(delta * pull_aim_turn_speed, 0.0, 1.0)
-
 	pull_direction = Vector2.from_angle(lerp_angle(pull_direction.angle(), aim.angle(), weight))
 
 
@@ -642,7 +591,6 @@ func stunned(delta: float) -> void:
 func _recover_from_stun() -> void:
 	var next_state: State = pull_return_state
 
-	# Never return into a state that would lock the enemy again.
 	if next_state in [State.PULLED, State.STUNNED, State.DEAD]:
 		next_state = State.IDLE
 
@@ -657,20 +605,16 @@ func can_be_pulled() -> bool:
 	return current_state not in [State.DEAD, State.PULLED, State.STUNNED]
 
 
-## Returns true if the pull started, false if it was refused.
 func start_pull(puller: Node2D, direction: Vector2, distance: float, max_speed: float, deceleration: float, stun_time: float) -> bool:
-
 	if not can_be_pulled():
 		return false
 
 	if not is_instance_valid(puller):
 		return false
 
-	# Needs a clear line to the puller (no pulling through walls).
 	if !can_see_player(puller):
 		return false
 
-	# Remember the state before being pulled.
 	pull_return_state = current_state
 
 	pull_owner = puller
@@ -685,8 +629,6 @@ func start_pull(puller: Node2D, direction: Vector2, distance: float, max_speed: 
 	pull_stun_duration = stun_time
 
 	pull_elapsed = 0.0
-
-	# Calculate the initial destination.
 	pull_target_position = (puller.global_position + pull_direction * pull_distance)
 
 	velocity = Vector2.ZERO
